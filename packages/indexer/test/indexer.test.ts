@@ -1,6 +1,8 @@
 import { env } from "cloudflare:workers";
 import {
   entryBundle,
+  gzip,
+  writeTar,
   formatCheckpoint,
   formatRecord,
   parseSignerKey,
@@ -12,7 +14,7 @@ import {
   TILE_WIDTH,
 } from "@pome-registry/protocol";
 import { beforeEach, describe, expect, it } from "vitest";
-import { defaultRootName, index, isLicenseExpression, readManifest } from "../src/index.ts";
+import { defaultRootName, index, isLicenseExpression, readManifest, readReadme, synopsisOf } from "../src/index.ts";
 
 // pkgs-api の migrations/（0001 から 0004）のうち、indexer が書く表。pomes の全文検索の表と trigger も
 // 写して、upsert が trigger を通っても壊れないことを確かめる。
@@ -21,6 +23,7 @@ const SCHEMA = [
   "drop table if exists pomes",
   "drop table if exists pome_versions",
   "drop table if exists pome_dependencies",
+  "drop table if exists pome_readmes",
   "drop table if exists index_progress",
   `create table pomes (
      path text primary key, module text not null, version text not null,
@@ -50,6 +53,8 @@ const SCHEMA = [
   `create table pome_dependencies (
      path text not null, version text not null, dependency text not null, requirement text not null,
      primary key (path, version, dependency))`,
+  `create table pome_readmes (
+     path text not null, version text not null, readme text not null, primary key (path, version))`,
   "create table index_progress (name text primary key, size integer not null)",
 ];
 
@@ -87,6 +92,13 @@ async function publish(p: Pome, extra = ""): Promise<void> {
     proxyPaths.info(path, version),
     JSON.stringify({ version: p.version, commit: COMMIT, time: "2026-10-20T00:00:00Z" }),
   );
+}
+
+// proxy が置くアーカイブ。`files` は根からのパスと中身。
+async function archive(p: Pome, files: Record<string, string>): Promise<void> {
+  const encoder = new TextEncoder();
+  const tar = writeTar(Object.entries(files).map(([path, content]) => ({ path, content: encoder.encode(content) })));
+  await env.PROXY.put(proxyPaths.archive(parseSourcePath(p.path), parseVersion(p.version)), await gzip(tar));
 }
 
 async function versions(): Promise<Record<string, unknown>[]> {
@@ -266,6 +278,99 @@ describe("index into pomes", () => {
 
     await index(env);
     expect(await versions()).toEqual([expect.objectContaining({ path: a.path, license: "MIT", module: "Again" })]);
+  });
+});
+
+describe("index the README", () => {
+  it("writes the README of each version and the synopsis of the latest", async () => {
+    const old = { path: "github.com/acme/doc", version: "v1.0.0" };
+    const next = { path: "github.com/acme/doc", version: "v1.1.0" };
+    await record([old, next]);
+    await publish(old);
+    await publish(next);
+    await archive(old, { "README.md": "# Doc\n\nThe old one.\n", "src/doc.emel": "" });
+    await archive(next, { "README.md": "# Doc\n\nThe [new](https://example.com) one.\n" });
+
+    await index(env);
+    const { results } = await env.DB.prepare("select version, readme from pome_readmes order by version").all();
+    expect(results).toEqual([
+      { version: "v1.0.0", readme: "# Doc\n\nThe old one.\n" },
+      { version: "v1.1.0", readme: "# Doc\n\nThe [new](https://example.com) one.\n" },
+    ]);
+    expect(await pomes()).toEqual([expect.objectContaining({ version: "v1.1.0", synopsis: "The new one." })]);
+  });
+
+  it("empties the synopsis when the latest version has no README, and keeps it when the archive is missing", async () => {
+    const a = { path: "github.com/acme/bare", version: "v1.0.0" };
+    const b = { path: "github.com/acme/bare", version: "v1.1.0" };
+    const c = { path: "github.com/acme/bare", version: "v1.2.0" };
+    await record([a]);
+    await publish(a);
+    await archive(a, { "README.md": "Bare." });
+    await index(env);
+    expect((await pomes())[0]).toEqual(expect.objectContaining({ synopsis: "Bare." }));
+
+    await record([a, b]);
+    await publish(b);
+    await archive(b, { "src/bare.emel": "" });
+    await index(env);
+    expect((await pomes())[0]).toEqual(expect.objectContaining({ version: "v1.1.0", synopsis: "" }));
+
+    // c はアーカイブがない（読めない）ので、b が書いた値が残る。
+    await env.DB.prepare("update pomes set synopsis = 'kept' where path = ?").bind(a.path).run();
+    await record([a, b, c]);
+    await publish(c);
+    await index(env);
+    expect((await pomes())[0]).toEqual(expect.objectContaining({ version: "v1.2.0", synopsis: "kept" }));
+  });
+});
+
+describe("readReadme", () => {
+  const tarGz = async (files: Record<string, string>) => {
+    const encoder = new TextEncoder();
+    return gzip(writeTar(Object.entries(files).map(([path, content]) => ({ path, content: encoder.encode(content) }))));
+  };
+
+  it("takes the README at the root, README.md first", async () => {
+    expect(await readReadme(await tarGz({ README: "plain", "README.md": "md", "docs/README.md": "nested" }))).toBe("md");
+    expect(await readReadme(await tarGz({ "readme.txt": "txt", "docs/README.md": "nested" }))).toBe("txt");
+  });
+
+  it("is null without one", async () => {
+    expect(await readReadme(await tarGz({ "docs/README.md": "nested" }))).toBeNull();
+  });
+
+  it("drops the BOM and CR", async () => {
+    expect(await readReadme(await tarGz({ "README.md": "\uFEFFa\r\nb" }))).toBe("a\nb");
+  });
+});
+
+describe("synopsisOf", () => {
+  it("is the first paragraph without the markup", () => {
+    const readme = [
+      "# Quince",
+      "",
+      "[![CI](https://x/badge.svg)](https://x) ![v](https://y.svg)",
+      "<p align=center><img src=logo.png></p>",
+      "",
+      "A **small** web framework",
+      "for `Emela`, built on [Workers](https://workers.dev).",
+      "",
+      "Second paragraph.",
+    ].join("\n");
+    expect(synopsisOf(readme)).toBe("A small web framework for Emela, built on Workers.");
+  });
+
+  it("skips code, quotes and tables, and is empty without a paragraph", () => {
+    expect(synopsisOf("```\ncode\n```\n> quote\n\n| a |\n\nText.")).toBe("Text.");
+    expect(synopsisOf("# Title\n\n```\ncode\n```\n")).toBe("");
+  });
+
+  it("keeps snake_case and cuts a long paragraph", () => {
+    expect(synopsisOf("Use read_all and _italic_ here.")).toBe("Use read_all and italic here.");
+    const long = synopsisOf("x".repeat(300));
+    expect([...long]).toHaveLength(200);
+    expect(long.endsWith("…")).toBe(true);
   });
 });
 
