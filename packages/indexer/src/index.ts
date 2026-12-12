@@ -2,12 +2,13 @@
 //
 // Cron で起き、前回読んだところ（index_progress）から checkpoint の大きさまで、entries tile の記録を
 // 読む。版の commit と時刻は proxy の `.info` から、要求する emela，license，root 名，依存は `.toml`
-// から取る。版を写すたびに、その Pome の pomes の行を最新版に合わせ、importers を数え直す。
+// から、README と synopsis はアーカイブから取る。版を写すたびに、その Pome の pomes の行を最新版に合わせ、importers を数え直す。
 //
 // proxy は「sumdb に記録 → R2 → `.info`」の順に置くので、記録はあっても `.info` がまだない版がある。
 // そこで止めて、次の Cron でその版から読み直す。記録の順に写すので、読んだところより前は全部写っている。
 
 import {
+  gunzip,
   openNote,
   parseCheckpoint,
   parseRecord,
@@ -15,6 +16,7 @@ import {
   locationOf,
   proxyPaths,
   readEntryBundle,
+  readTar,
   type SourcePath,
   type SumRecord,
   sumdbPaths,
@@ -26,7 +28,7 @@ import { parse as parseToml } from "smol-toml";
 // index_progress での sumdb の名前。
 const LOG = "sumdb";
 
-// 1回に写す記録の数。記録ごとに R2 を2回読むので、Worker の subrequest の上限より十分小さくする。
+// 1回に写す記録の数。記録ごとに R2 を3回読むので、Worker の subrequest の上限より十分小さくする。
 const BATCH = 100;
 
 export type IndexResult = {
@@ -52,6 +54,7 @@ export async function index(env: Env, batch = BATCH): Promise<IndexResult> {
 
   const writes: D1PreparedStatement[] = [];
   const touched = new Set<string>();
+  const readmes: VersionRow[] = [];
   let to = from;
   let waiting: string | undefined;
   for (const record of records) {
@@ -60,13 +63,16 @@ export async function index(env: Env, batch = BATCH): Promise<IndexResult> {
       waiting = `${record.path}@${record.version.raw}`;
       break;
     }
-    writes.push(insertVersion(env.DB, row), ...insertDependencies(env.DB, row));
+    writes.push(insertVersion(env.DB, row), ...insertDependencies(env.DB, row), ...insertReadme(env.DB, row));
     touched.add(row.path);
+    readmes.push(row);
     to++;
   }
   if (to > from) {
     const pomes = [...touched].map((path) => upsertPome(env.DB, path));
-    await env.DB.batch([...writes, ...pomes, countImporters(env.DB), saveProgress(env.DB, to)]);
+    // pomes の行が最新版に揃ってから、その版の synopsis を書く。
+    const synopses = readmes.flatMap((row) => updateSynopsis(env.DB, row));
+    await env.DB.batch([...writes, ...pomes, ...synopses, countImporters(env.DB), saveProgress(env.DB, to)]);
   }
   return waiting === undefined ? { from, to, size } : { from, to, size, waiting };
 }
@@ -121,6 +127,8 @@ type VersionRow = {
   readonly license: string | undefined;
   readonly module: string;
   readonly dependencies: readonly Dependency[];
+  // 根の README。README がなければ null，アーカイブを読めなければ undefined。
+  readonly readme: string | null | undefined;
   readonly commit: string;
   readonly hash: string;
 };
@@ -143,9 +151,10 @@ export type Manifest = {
 // 記録の版の行。proxy にまだ `.info` か `.toml` がなければ undefined。
 async function versionRow(bucket: R2Bucket, record: SumRecord): Promise<VersionRow | undefined> {
   const { path, version } = record;
-  const [info, manifest] = await Promise.all([
+  const [info, manifest, archive] = await Promise.all([
     bucket.get(proxyPaths.info(path, version)),
     bucket.get(proxyPaths.manifest(path, version)),
+    bucket.get(proxyPaths.archive(path, version)),
   ]);
   if (info === null || manifest === null) return undefined;
   const { commit, time } = await info.json<VersionInfo>();
@@ -162,9 +171,73 @@ async function versionRow(bucket: R2Bucket, record: SumRecord): Promise<VersionR
     license,
     module,
     dependencies,
+    readme: archive === null ? undefined : await readReadme(new Uint8Array(await archive.arrayBuffer())).catch(() => undefined),
     commit,
     hash: record.tree,
   };
+}
+
+// 展開したアーカイブの大きさの上限。proxy の取り込みの上限（木 32 MiB，1万ファイル）に、tar のヘッダの分を
+// 足したもの。
+const MAX_EXPANDED = 32 * 1024 * 1024 + 10_000 * 2048 + 1024;
+
+// D1 の行に入れる README の上限。超えた分は捨てる。
+const MAX_README = 256 * 1024;
+
+// 根の README を選ぶ順。名前の大文字小文字は見ない。
+const README_NAMES = ["readme.md", "readme.markdown", "readme", "readme.txt"];
+
+// アーカイブ（`.tar.gz`）から根の README を読む。なければ null。
+export async function readReadme(archive: Uint8Array): Promise<string | null> {
+  const files = readTar(await gunzip(archive, MAX_EXPANDED));
+  const rank = (path: string) => README_NAMES.indexOf(path.toLowerCase());
+  const found = files.filter((f) => rank(f.path) >= 0).sort((a, b) => rank(a.path) - rank(b.path))[0];
+  if (found === undefined) return null;
+  const text = new TextDecoder().decode(found.content.subarray(0, MAX_README));
+  return text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+}
+
+// synopsis の長さの上限（文字数）。超えたら切って `…` を付ける。
+const MAX_SYNOPSIS = 200;
+
+// README の最初の段落を、Markdown の記法を外した1行にする。見出し、画像やバッジだけの行、HTML の行、
+// コードブロック、表、引用は飛ばす。段落がなければ空。
+export function synopsisOf(readme: string): string {
+  const lines = readme.split("\n");
+  const paragraph: string[] = [];
+  let fence = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^(```|~~~)/.test(line)) {
+      fence = !fence;
+      if (paragraph.length > 0) break;
+      continue;
+    }
+    if (fence) continue;
+    const skip =
+      line === "" ||
+      /^#{1,6}(\s|$)/.test(line) ||
+      /^(=+|-+)$/.test(line) ||
+      /^</.test(line) ||
+      /^[>|]/.test(line) ||
+      /^(\[?!\[[^\]]*\]\([^)]*\)(\]\([^)]*\))?\s*)+$/.test(line);
+    if (skip) {
+      if (paragraph.length > 0) break;
+      continue;
+    }
+    paragraph.push(line);
+  }
+  const text = paragraph
+    .join(" ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(^|[^\w*])[*_]([^*_]+)[*_](?=[^\w*]|$)/g, "$1$2")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = [...text];
+  return chars.length > MAX_SYNOPSIS ? `${chars.slice(0, MAX_SYNOPSIS - 1).join("").trimEnd()}…` : text;
 }
 
 // `path` の版の Pome.toml を読む。proxy が検査して取り込んだものなので TOML としては読める。
@@ -293,11 +366,34 @@ function insertDependencies(db: D1Database, r: VersionRow): D1PreparedStatement[
   );
 }
 
+function insertReadme(db: D1Database, r: VersionRow): D1PreparedStatement[] {
+  if (typeof r.readme !== "string") return [];
+  return [
+    db
+      .prepare(
+        `insert into pome_readmes (path, version, readme) values (?, ?, ?)
+         on conflict (path, version) do update set readme = excluded.readme`,
+      )
+      .bind(r.path, r.version, r.readme),
+  ];
+}
+
+// pomes の行がこの版を指していれば、その synopsis を README から書く。README がなければ空にする。
+// アーカイブを読めなかった版では書かず、前の値を残す。
+function updateSynopsis(db: D1Database, r: VersionRow): D1PreparedStatement[] {
+  if (r.readme === undefined) return [];
+  return [
+    db
+      .prepare("update pomes set synopsis = ? where path = ? and version = ?")
+      .bind(r.readme === null ? "" : synopsisOf(r.readme), r.path, r.version),
+  ];
+}
+
 // 版の並び。pkgs-api の `Pome.latest` と同じく、最新のリリース、なければ最新のプレリリースが先頭。
 const LATEST_FIRST = "pre = '' desc, major desc, minor desc, patch desc, pre desc";
 
-// `path` の pomes の行を、pome_versions にある最新版に合わせる。synopsis と symbols はまだ作らないので、
-// 新しい行は空のまま、既にある行はそのまま残す。importers は countImporters が数える。
+// `path` の pomes の行を、pome_versions にある最新版に合わせる。synopsis は updateSynopsis が書く。
+// symbols はまだ作らないので、新しい行は空のまま、既にある行はそのまま残す。importers は countImporters が数える。
 function upsertPome(db: D1Database, path: string): D1PreparedStatement {
   return db
     .prepare(
